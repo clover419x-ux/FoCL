@@ -1,0 +1,34 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signed() { return request.auth != null; }
+    function hasRole() { return signed() && exists(/databases/$(db)/documents/users/$(request.auth.uid)); }
+    function role() { return get(/databases/$(db)/documents/users/$(request.auth.uid)).data.role; }
+    function isOwner() { return hasRole() && role() == 'owner'; }   // вы (админ)
+    function isGiver() { return hasRole() && role() == 'admin'; }   // тот, кому вы дали право выдавать опыт
+
+    match /users/{u} {
+      allow read: if signed() && (request.auth.uid == u || isOwner());
+      allow write: if isOwner();
+    }
+
+    match /cards/{c} {
+      allow get: if true;            // нужно, чтобы страница приглашения показала ник до регистрации
+      allow list: if signed();       // топ активности для вошедших
+      allow create, delete: if isOwner();
+      allow update: if isOwner()
+        // первый человек занимает карточку: меняется только поле owner, и только если оно пустое
+        || (signed() && resource.data.owner == null
+            && request.resource.data.owner == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['owner']))
+        // выдающий опыт может менять только поля опыта
+        || (isGiver()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stats','act','last','decayed','upd']));
+    }
+
+    match /log/{l} {
+      allow read: if isOwner();
+      allow create: if isOwner() || isGiver();
+    }
+  }
+}
