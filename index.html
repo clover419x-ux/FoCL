@@ -86,6 +86,9 @@ body{background:radial-gradient(1100px 600px at 10% -10%,#2b2257 0,transparent 6
 <main id="app"></main>
 <div id="modal"></div>
 
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script>
 const STATS=['Ловкость','Интеллект','Сила','Зоркость','Коммуникация','Реакция','Врачевание'];
 const FAC=['Болотник','Пустотник','Хранитель'];
@@ -99,19 +102,86 @@ const today=()=>{const d=new Date();return String(d.getDate()).padStart(2,'0')+'
 const nowStr=()=>today()+' '+new Date().toTimeString().slice(0,5);
 const parseD=s=>{const m=/(\d+)\.(\d+)\.(\d+)/.exec(s||'');return m?new Date(+m[3],+m[2]-1,+m[1]):null};
 
-let DB={cards:[],log:[]};
-try{DB=JSON.parse(localStorage.getItem(KEY))||DB}catch(e){}
-const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(DB))}catch(e){alert('Не удалось сохранить (место закончилось? Фото слишком большие?)')}};
+/* ===== Firebase: впишите свои ключи (Project settings → Your apps → Web) ===== */
+const FB_CONFIG={apiKey:'ВСТАВЬТЕ_apiKey',authDomain:'ВСТАВЬТЕ',projectId:'ВСТАВЬТЕ',appId:'ВСТАВЬТЕ'};
+let DB={cards:[],log:[]};const SYNC={};const FB={user:null,auth:null,fs:null,loaded:false,unsub:null};
+FB.unsubs=[];FB.logUn=null;
+let JOIN=null,AERR='';
+const joinId=()=>{const m=/#join=([^&]+)/.exec(location.hash);return m?decodeURIComponent(m[1]):null};
+function initFB(){
+  if(FB_CONFIG.apiKey.startsWith('ВСТАВЬТЕ')||typeof firebase==='undefined'){
+    document.getElementById('app').innerHTML='<div class="panel">⚠ Firebase не настроен: вставьте ключи в FB_CONFIG в начале скрипта.</div>';return}
+  firebase.initializeApp(FB_CONFIG);FB.auth=firebase.auth();FB.fs=firebase.firestore();
+  const jid=joinId();
+  if(jid)FB.fs.collection('cards').doc(jid).get().then(d=>{
+    JOIN=!d.exists?{err:'Ссылка недействительна.'}:d.data().owner?{err:'Эта карточка уже занята.'}:{id:jid,nick:d.data().nick};
+    if(!FB.user)render();
+  },()=>{JOIN={err:'Ссылка недействительна.'};if(!FB.user)render()});
+  FB.auth.onAuthStateChanged(u=>{
+    FB.user=u;FB.role='member';FB.unsubs.forEach(f=>f());FB.unsubs=[];if(FB.logUn){FB.logUn();FB.logUn=null}
+    DB={cards:[],log:[]};
+    if(!u){render();return}
+    FB.unsubs.push(FB.fs.collection('users').doc(u.uid).onSnapshot(d=>{
+      FB.role=(d.data()||{}).role||'member';
+      if(FB.role==='owner'&&!FB.logUn)FB.logUn=FB.fs.collection('log').orderBy('ts','desc').limit(300).onSnapshot(sn=>{DB.log=sn.docs.map(x=>Object.assign({},x.data(),{sent:1}));if(S.view==='log')render()},()=>{});
+      render();
+    },()=>{}));
+    FB.unsubs.push(FB.fs.collection('cards').onSnapshot(snap=>{
+      DB.cards=snap.docs.map(d=>d.data());
+      Object.keys(SYNC).forEach(k=>delete SYNC[k]);DB.cards.forEach(c=>SYNC[c.id]=JSON.stringify(c));
+      if(isAdmin())decay();
+      if(!snap.metadata.hasPendingWrites)render();
+    },e=>alert('Ошибка чтения базы: '+e.message)));
+  });
+}
+/* Записываем в базу только изменённые карточки и новые записи истории (только админ) */
+function save(){
+  if(!FB.user||!FB.fs)return;
+  const err=e=>alert('Не удалось сохранить: '+e.message);
+  DB.cards.forEach(c=>{const j=JSON.stringify(c);if(SYNC[c.id]!==j){SYNC[c.id]=j;FB.fs.collection('cards').doc(c.id).set(JSON.parse(j)).catch(err)}});
+  Object.keys(SYNC).forEach(id=>{if(!DB.cards.some(c=>c.id===id)){delete SYNC[id];FB.fs.collection('cards').doc(id).delete().catch(err)}});
+  DB.log.filter(l=>!l.sent).forEach(l=>{l.sent=1;FB.fs.collection('log').add(Object.assign({},l,{ts:Date.now()})).catch(err)});
+}
+const val=id=>document.getElementById(id).value.trim();
+function aerr(m){AERR=m;const el=document.getElementById('aerr');if(el)el.textContent=m}
+function doLogin(){if(!FB.auth)return;FB.auth.signInWithEmailAndPassword(val('ae'),document.getElementById('ap').value).then(()=>{AERR=''},()=>aerr('Неверный email или пароль'))}
+function doRegister(){
+  const pw=document.getElementById('ap').value;
+  FB.auth.createUserWithEmailAndPassword(val('ae'),pw).then(cr=>
+    FB.fs.collection('cards').doc(JOIN.id).update({owner:cr.user.uid}).then(
+      ()=>{JOIN=null;AERR='';history.replaceState(null,'',location.pathname)},
+      ()=>{cr.user.delete();aerr('Карточка уже занята или ссылка недействительна')}),
+    er=>aerr(er.code==='auth/email-already-in-use'?'Этот email уже зарегистрирован':er.code==='auth/weak-password'?'Пароль слишком короткий (от 6 символов)':'Ошибка: '+er.message));
+}
+function authHtml(){
+  const j=JOIN,reg=j&&!j.err;
+  return `<div class="viewer"><div class="panel" style="margin-top:8vh;text-align:center"><h1 style="margin-top:0">Pony Town</h1>
+  ${j?(j.err?`<p class="nf">${j.err}</p>`:`<p>Вас пригласили создать аккаунт для карточки <b>${esc(j.nick)}</b></p>`):'<p class="muted">Вход для участников. Регистрация — только по ссылке от администратора.</p>'}
+  <div class="f" style="max-width:320px;margin:10px auto;text-align:left"><label>Email</label><input id="ae" type="email" autocomplete="username"></div>
+  <div class="f" style="max-width:320px;margin:10px auto;text-align:left"><label>Пароль${reg?' (от 6 символов)':''}</label><input id="ap" type="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')${reg?'doRegister()':'doLogin()'}"></div>
+  <div id="aerr" class="nf">${AERR}</div>
+  <div class="bottom" style="justify-content:center">${reg?`<button class="btn-ok" onclick="doRegister()">Создать аккаунт</button><button onclick="JOIN=null;history.replaceState(null,'',location.pathname);render()">Уже есть аккаунт — войти</button>`:'<button class="btn-ok" onclick="doLogin()">Войти</button>'}</div></div></div>`;
+}
+function toggleGive(id){const c=byId(id);if(!c.owner)return alert('Сначала человек должен зарегистрироваться по ссылке-приглашению');
+  c.canGive=!c.canGive;FB.fs.collection('users').doc(c.owner).set({role:c.canGive?'admin':'member'}).catch(e=>alert(e.message));
+  log(c,c.canGive?'Выданы права выдачи опыта':'Права выдачи опыта сняты');save();render()}
+function unlink(id){const c=byId(id);if(!confirm('Отвязать аккаунт от карточки?'))return;
+  if(c.owner)FB.fs.collection('users').doc(c.owner).set({role:'member'});
+  c.owner=null;c.canGive=false;log(c,'Аккаунт отвязан');save();render()}
+function authBtns(){
+  if(!FB.user)return '';
+  return (FB.role==='owner'?`<button title="Переключить режим просмотра" onclick="toggleRole()">${isAdmin()?'🛡':'👤'}<small>${isAdmin()?'Админ':'Участник'}</small></button>`:'')+`<button title="Выйти" onclick="FB.auth.signOut()">🚪<small>Выйти</small></button>`;
+}
 
 let S={view:'list',id:null,edit:false,q:'',role:(()=>{try{return localStorage.getItem('pt_role')==='user'?'user':'admin'}catch(e){return 'admin'}})()};
 const byId=id=>DB.cards.find(c=>c.id===id);
 
 function newCard(){
   const st={};STATS.forEach(n=>st[n]={lvl:0,xp:0});
-  return {id:'c'+Date.now(),nick:'Новая карточка',soc:'',fac:'Болотник',pos:'',moon:0,rank:1,squad:'Боевой',stats:st,
-    status:'Активен',act:0,last:'',upd:nowStr(),photo:'',decayed:0};
+  return {id:'c'+Date.now()+Math.random().toString(36).slice(2,7),nick:'Новая карточка',soc:'',fac:'Болотник',pos:'',moon:0,rank:1,squad:'Боевой',stats:st,
+    status:'Активен',act:0,last:'',upd:nowStr(),photo:'',decayed:0,owner:null,canGive:false};
 }
-function log(card,text){DB.log.unshift({t:nowStr(),id:card.id,nick:card.nick,text});DB.log=DB.log.slice(0,500);card.upd=nowStr()}
+function log(card,text){DB.log.unshift({t:nowStr(),id:card.id,nick:card.nick,text,who:whoAmI()});DB.log=DB.log.slice(0,500);card.upd=nowStr()}
 
 /* Опыт: переполнение -> уровень +1, счётчик сбрасывается, порог растёт на 100 */
 function addXp(card,stat,amount){
@@ -134,11 +204,7 @@ function decay(){
 }
 
 /* ---------- Ссылка «только просмотр»: данные карточки внутри ссылки ---------- */
-function makeLink(c){
-  const data=Object.assign({},c);
-  const json=JSON.stringify({card:data,top:DB.cards.map(x=>({id:x.id,nick:x.nick,fac:x.fac,status:x.status,act:x.act,accent:th(x).accent}))});
-  return location.href.split('#')[0]+'#v='+btoa(unescape(encodeURIComponent(json)));
-}
+function makeLink(c){return location.href.split('#')[0]+'#join='+c.id}
 let VT=null;
 function readLink(){
   const m=/#v=(.+)$/.exec(location.hash);if(!m)return null;
@@ -151,7 +217,9 @@ const BG=[['Ночь','#2a2150,#0f172a'],['Закат','#6b2a6e,#c2410c'],['Ле
 const th=c=>Object.assign({accent:'#c45fa3',bg:0},c.theme);
 const grad=c=>`linear-gradient(135deg,${(BG[th(c).bg]||BG[0])[1]})`;
 function setTheme(k,v){const c=byId(S.id);c.theme=Object.assign(th(c),{[k]:v});log(c,'Изменено оформление');save();render()}
-const isAdmin=()=>S.role==='admin';
+const isAdmin=()=>!!(FB.user&&FB.role==='owner'&&!S.asUser);
+const myCard=()=>DB.cards.find(c=>FB.user&&c.owner===FB.user.uid);
+const whoAmI=()=>FB.role==='owner'?'Админ':(myCard()?myCard().nick:'?');
 function viewNav(){
   if(!VT)return '';
   const t=S.view==='top';
@@ -161,23 +229,24 @@ function vTopHtml(){
   const arr=[...VT].sort((a,b)=>b.act-a.act),med=['🥇','🥈','🥉'];
   return `<div class="head"><h1>🏆 Топ по активности</h1></div><div class="panel">${arr.map((c,i)=>`<div class="toprow" style="--ac:${c.accent||'#c45fa3'};cursor:default"><span class="rank">${med[i]||i+1}</span><div class="photo mini">${esc((c.nick||'?')[0].toUpperCase())}</div><div style="flex:1"><b>${esc(c.nick)}</b>${c.id===VIEW.id?' <span class="chip">Это вы</span>':''}<div class="muted">${esc(c.fac)} · ${esc(c.status)}</div></div><div class="actn">${c.act} ⚡</div></div>`).join('')}</div><p class="muted">Топ на момент создания ссылки.</p>`;
 }
-function toggleRole(){S.role=isAdmin()?'user':'admin';S.edit=false;try{localStorage.setItem('pt_role',S.role)}catch(e){}if(S.view==='log')S.view='list';render()}
+function toggleRole(){S.asUser=!S.asUser;S.edit=false;if(S.asUser&&S.view==='log')S.view='list';render()}
 function topHtml(){
   const arr=[...DB.cards].sort((a,b)=>b.act-a.act),med=['🥇','🥈','🥉'];
-  return `<div class="head"><h1>🏆 Топ по активности</h1></div><div class="panel">${arr.map((c,i)=>`<div class="toprow" style="--ac:${th(c).accent}" onclick="go('card','${c.id}')"><span class="rank">${med[i]||i+1}</span><div class="photo mini">${c.photo?`<img src="${c.photo}" alt="">`:'👤'}</div><div style="flex:1"><b>${esc(c.nick)}</b><div class="muted">${esc(c.fac)} · ${esc(c.status)}</div></div><div class="actn">${c.act} ⚡</div></div>`).join('')||'<p class="muted">Карточек пока нет.</p>'}</div>`;
+  return `<div class="head"><h1>🏆 Топ по активности</h1></div><div class="panel">${arr.map((c,i)=>`<div class="toprow" style="--ac:${th(c).accent};${isAdmin()?'':'cursor:default'}" ${isAdmin()?`onclick="go('card','${c.id}')"`:''}><span class="rank">${med[i]||i+1}</span><div class="photo mini">${c.photo?`<img src="${c.photo}" alt="">`:'👤'}</div><div style="flex:1"><b>${esc(c.nick)}</b>${FB.user&&c.owner===FB.user.uid?' <span class="chip">Это вы</span>':''}<div class="muted">${esc(c.fac)} · ${esc(c.status)}</div></div><div class="actn">${c.act} ⚡</div></div>`).join('')||'<p class="muted">Карточек пока нет.</p>'}</div>`;
 }
 /* ---------- Отрисовка ---------- */
 function render(){
-  if(!isAdmin()&&S.view==='log')S.view='list';
+  const app=document.getElementById('app'),side=document.getElementById('side');
+  if(VIEW){side.innerHTML=viewNav();app.innerHTML='<div class="viewer">'+(S.view==='top'&&VT?vTopHtml():cardHtml(VIEW,false,true,true))+'</div>';return}
+  if(!FB.user){side.innerHTML='';app.innerHTML=authHtml();return}
+  const adm=isAdmin();
+  if(!adm&&!['card','top'].includes(S.view))S.view='card';
   const nav=(v,i,t)=>`<button class="${S.view===v?'act':''}" title="${t}" onclick="go('${v}')">${i}<small>${t}</small></button>`;
-  document.getElementById('side').innerHTML=VIEW?viewNav():nav('list','🗂','Карточки')+nav('top','🏆','Топ')+(isAdmin()?nav('log','🕘','История'):'')+
-    `<span class="sp"></span><button title="Переключить режим" onclick="toggleRole()">${isAdmin()?'🛡':'👤'}<small>${isAdmin()?'Админ':'Участник'}</small></button>`;
-  const app=document.getElementById('app');
-  if(VIEW){app.innerHTML='<div class="viewer">'+(S.view==='top'&&VT?vTopHtml():cardHtml(VIEW,false,true,true))+'</div>';return}
+  side.innerHTML=(adm?nav('list','🗂','Карточки')+nav('top','🏆','Топ')+nav('log','🕘','История'):nav('card','🪪','Моя')+nav('top','🏆','Топ')+(FB.role==='admin'?'<button title="Начислить опыт" onclick="openPoints()">⚡<small>Опыт</small></button>':''))+`<span class="sp"></span>${authBtns()}`;
   if(S.view==='list')app.innerHTML=listHtml();
   else if(S.view==='top')app.innerHTML=topHtml();
   else if(S.view==='log')app.innerHTML=logHtml();
-  else if(S.view==='card'){const c=byId(S.id);app.innerHTML=c?cardHtml(c,S.edit&&isAdmin(),!isAdmin(),false):'Нет карточки'}
+  else{const c=adm?byId(S.id):myCard();app.innerHTML=c?cardHtml(c,S.edit&&adm,!adm,!adm):'<div class="panel">К вашему аккаунту пока не привязана карточка.</div>'}
 }
 function go(v,id){S.view=v;S.id=id||null;S.edit=false;render()}
 
@@ -204,13 +273,13 @@ function addCard(){const c=newCard();DB.cards.push(c);log(c,'Создана ка
 
 function logHtml(){
   return `<div class="head"><h1>ИСТОРИЯ</h1><span class="sp"></span><button onclick="go('list')">← К карточкам</button></div>
-  <div class="panel"><table class="tbl">${DB.log.map(l=>`<tr><td class="muted" style="white-space:nowrap">${l.t}</td><td><b>${esc(l.nick)}</b></td><td>${esc(l.text)}</td></tr>`).join('')||'<tr><td class="muted">Пока пусто</td></tr>'}</table></div>`;
+  <div class="panel"><table class="tbl">${DB.log.map(l=>`<tr><td class="muted" style="white-space:nowrap">${l.t}</td><td><b>${esc(l.nick)}</b><div class="muted">${esc(l.who||'')}</div></td><td>${esc(l.text)}</td></tr>`).join('')||'<tr><td class="muted">Пока пусто</td></tr>'}</table></div>`;
 }
 
 /* Карточка. admin: edit — режим (+); viewer — то, что видит человек по ссылке */
 function cardHtml(c,edit,viewer,standalone){
   const T=th(c);
-  const hero=`<div class="hero" style="background:${grad(c)}"><div class="photo">${c.photo?`<img src="${c.photo}" alt="">`:'👤'}</div><div><h1>${esc(c.nick)}</h1><div class="mt">${esc(c.motto||'')}</div><div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap"><span class="chip">${esc(c.fac)}</span><span class="chip">Ранг ${c.rank}</span><span class="chip">${esc(c.squad)}</span><span class="chip">${esc(c.status)}</span>${c.pos?`<span class="chip">${esc(c.pos)}</span>`:''}</div></div></div>`;
+  const hero=`<div class="hero" style="background:${grad(c)}"><div class="photo">${c.photo?`<img src="${c.photo}" alt="">`:'👤'}</div><div><h1>${esc(c.nick)}</h1><div class="mt">${esc(c.motto||'')}</div><div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap"><span class="chip">${esc(c.fac)}</span><span class="chip">Ранг ${c.rank}</span><span class="chip">${esc(c.squad)}</span><span class="chip">${esc(c.status)}</span>${c.pos?`<span class="chip">${esc(c.pos)}</span>`:''}${c.canGive?'<span class="chip">🛡 Выдаёт опыт</span>':''}${!viewer?`<span class="chip">${c.owner?'✅ зарегистрирован':'⏳ ждёт регистрации'}</span>`:''}</div></div></div>`;
   const design=edit?`<div class="panel"><h2>ОФОРМЛЕНИЕ</h2><div class="muted" style="margin-bottom:6px">Цвет акцента</div><div class="sw">${ACC.map(a=>`<b style="background:${a}" onclick="setTheme('accent','${a}')"></b>`).join('')}<input type="color" value="${T.accent}" style="width:44px;height:30px;padding:0" onchange="setTheme('accent',this.value)"></div><div class="muted" style="margin:14px 0 6px">Фон шапки</div><div class="sw">${BG.map((g,i)=>`<div class="bgp" style="background:linear-gradient(135deg,${g[1]});${T.bg===i?'border-color:#fff':''}" onclick="setTheme('bg',${i})">${g[0]}</div>`).join('')}</div></div>`:'';
   const f=(label,view,input)=>`<label>${label}</label><div>${edit?input:view}</div>`;
   const opt=(arr,v)=>arr.map(x=>`<option ${x===v?'selected':''}>${esc(x)}</option>`).join('');
@@ -246,7 +315,7 @@ function cardHtml(c,edit,viewer,standalone){
     ${viewer?'':`<h2 style="margin-top:16px">История активности</h2>
     <table class="tbl">${hist.map(l=>`<tr><td class="muted" style="white-space:nowrap">${l.t}</td><td>${esc(l.text)}</td></tr>`).join('')||'<tr><td class="muted">Пока пусто</td></tr>'}</table>`}</div>
   ${viewer?'':`<div class="bottom">
-    <button onclick="copyLink('${c.id}')">🔗 Ссылка (только просмотр)</button>
+    <button onclick="copyLink('${c.id}')">🔗 Ссылка-приглашение</button><button onclick="toggleGive('${c.id}')">${c.canGive?'🛡 Забрать права':'🛡 Дать права выдачи опыта'}</button>${c.owner?`<button onclick="unlink('${c.id}')">Отвязать аккаунт</button>`:''}
     <button class="btn-bad" onclick="delCard('${c.id}')">Удалить</button>
     <button class="tog ${edit?'on':''}" onclick="S.edit=!S.edit;render()" title="Показать/скрыть кнопки редактирования">${edit?'✓ Готово':'(+) Редактировать'}</button></div>`}</div>`;
 }
@@ -294,6 +363,7 @@ function findNick(){
 /* НАЧИСЛИТЬ = прибавить |значение|, СНЯТЬ = вычесть |значение| */
 function applyPts(sign){
   if(!P.id)return alert('Сначала выберите карточку по нику');
+  if(!isAdmin()&&byId(P.id).owner===FB.user.uid)return alert('Нельзя начислять опыт самому себе');
   const man=document.getElementById('pm').value;
   const val=man!==''?+man:P.preset;
   const amt=sign<0?-Math.abs(val):val;
@@ -304,7 +374,7 @@ function applyPts(sign){
   save();closeM();if(S.view==='card'&&S.id!==c.id)S.view='list';render();
 }
 
-decay();render();
+render();initFB();
 window.addEventListener('hashchange',()=>location.reload());
 </script>
 </body>
